@@ -24,10 +24,11 @@ Each patch site is described by what it *is*, and located at run time.
 
 **Symbols first.** Every `discord_voice.node` examined ships a full `.symtab` —
 around 64k function symbols, covering the bundled Opus and WebRTC code by name
-and Discord's own C++ under its mangled names. Five sites are just a function
-entry (`downmix_and_resample`, `hp_cutoff`, `dc_reject`,
-`webrtc::HighPassFilter::Process`, `AudioEncoderOpusConfig::IsOk`), so a symbol
-lookup is the whole job.
+and Discord's own C++ under its mangled names. Seventeen sites are just a
+function entry — `downmix_and_resample`, `hp_cutoff`, `dc_reject`,
+`webrtc::HighPassFilter::Process`, `AudioEncoderOpusConfig::IsOk`, and the
+twelve capture-processing and network-adaptor bypasses — so a symbol lookup is
+the whole job.
 
 **Signatures scoped to a function.** The rest need a specific instruction inside
 a function — an immediate operand, usually. Those search a byte pattern, but
