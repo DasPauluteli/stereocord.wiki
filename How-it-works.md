@@ -131,6 +131,253 @@ than by a fixed offset. What the original approach needed 92 bytes of injected
 code and a compiler to achieve, this does with a single float — on the builds
 where the old approach cannot work at all.
 
+## Holding stereo against the network adaptor
+
+Most sites are set before a call starts. This one exists because WebRTC can take
+stereo away again while the call is running.
+
+When signalling supplies an `audio_network_adaptor_config` naming a
+`ChannelController` — the module logs `Audio network adaptor enabled on SSRC` —
+the adaptor is polled with the current uplink estimate and gets to override the
+encoder's frame length, bitrate, FEC, DTX **and channel count**.
+`webrtc::ChannelController::MakeDecision` is the channel arm, and it is a
+33-instruction function that has been byte-identical from 1.0.153 through
+1.0.158:
+
+```
+mov  rax, [rdi+0x20]        ; channels_to_encode_
+cmp  byte [rdi+0x2c], 1     ; uplink estimate valid?
+jne  out
+cmp  rax, 1
+je   maybe_upgrade
+cmp  rax, 2
+jne  out
+mov  edx, [rdi+0x28]        ; uplink_bandwidth_bps_
+mov  ecx, 1
+mov  eax, 2
+cmp  edx, [rdi+0x1c]        ; channel_2_to_1_bandwidth_bps
+jle  commit                 ; <- the downgrade
+jmp  out
+maybe_upgrade:
+...
+mov  rax, [rdi+0x8]         ; num_encoder_channels
+cmp  rax, 2
+mov  ecx, 2
+cmovb rcx, rax              ; min(2, num_encoder_channels)
+commit:
+mov  [rdi+0x20], rcx
+mov  rax, rcx
+out:
+mov  [rsi+0x20], rax        ; config->num_channels
+mov  byte [rsi+0x28], 1     ; ...has_value
+ret
+```
+
+The result lands on the encoder as
+`opus_encoder_ctl(OPUS_SET_FORCE_CHANNELS, 1)`, and from there libopus folds the
+two channels to `(L+R)/2` itself. Nothing else in the catalogue covers it: the
+offer still advertises `stereo=1`, the capture frame still carries two channels,
+`AudioEncoderOpusConfig::num_channels` is still 2 — the adaptor has simply
+stopped using the second one. Symptomatically this is stereo that collapses
+partway into a call and comes back later, which reads like the patch wearing off
+rather than like congestion control doing its job.
+
+`ChannelController_ForceStereo` writes two `nop`s over the `jle`, so the
+fall-through `jmp` runs instead and the function exits with the count unchanged
+at 2.
+
+**Why not pin the written value to 2 instead.** `OPUS_SET_FORCE_CHANNELS`
+rejects a count above the encoder's own `st->channels` with `OPUS_BAD_ARG`, and
+`AudioEncoderOpusImpl::ApplyAudioNetworkAdaptor` wraps that call in an
+`RTC_CHECK` — a rejection aborts the client. Writing 2 unconditionally would do
+exactly that on any encoder that really is mono. Deleting only the downgrade
+leaves the `min(2, num_encoder_channels)` clamp on the upgrade path intact, so
+the patch is inert rather than fatal wherever the encoder has one channel.
+
+**Why it is not critical.** Stereo is negotiated and encoded without it; the
+downgrade only fires once the uplink estimate falls below
+`channel_2_to_1_bandwidth_bps`. Marking it critical would mean refusing to patch
+a build that lacks it, which is a worse trade than patching everything else and
+saying so. `patch` reports the difference in its summary line — `stereo` alone
+versus `stereo (held against the network adaptor)`.
+
+**Why it is not opt-in.** Pinning the channel count does override a congestion
+decision, but the bitrate patch already overrides the adaptor's other arm:
+`WebRtcOpus_SetBitRate` has its value argument replaced, so whatever the
+`BitrateController` asks for is discarded in favour of the configured rate.
+Leaving the channel arm adaptive while the bitrate arm is pinned gives the worst
+of both — mono at 248 kbps. Anyone genuinely uplink-constrained wants a lower
+`--bitrate`, not an adaptive channel count.
+
+If a build has no `ChannelController` at all, the site reports `n/a` rather than
+missing: `MakeDecision` is virtual and cannot be inlined away, so neither symbol
+nor signature present means the adaptor has no channel arm to downgrade with.
+
+## Frame size, and what was inherited rather than chosen
+
+The upstream project forced 10 ms Opus frames, and that choice was carried over
+here without being re-examined. It should not have been.
+
+At a fixed bitrate, a 10 ms frame spends the same per-frame side information —
+TOC byte, coarse energy, band allocation — over half as many samples as a 20 ms
+one, so proportionally less of the budget reaches the signal. On the wire the
+packet rate doubles: 100 packets/second instead of 50, each carrying RTP (12) +
+Discord's crypto tag + UDP (8) + IP (20), which takes per-packet overhead from
+roughly 25 kbps to roughly 50 kbps on top of an already high payload rate. What
+it buys is about 10 ms of latency, which is not what this tool is for.
+
+`AudioEncoderOpusConfig` already defaults to 20 ms, so the correct patch is no
+patch. `IsOk` only requires `frame_size_ms % 10 == 0`, so nothing downstream
+objects.
+
+## Encoder locks
+
+Every `WebRtcOpus_*` setter is the same handful of instructions around a single
+`opus_encoder_ctl`:
+
+```
+test rdi, rdi
+je   bail
+push rbp
+mov  rbp, rsp
+mov  edx, esi          ; <- the caller's value
+mov  rax, [rdi]
+...
+mov  esi, <request>    ; OPUS_SET_COMPLEXITY, OPUS_SET_BANDWIDTH, ...
+xor  eax, eax
+call opus_encoder_ctl
+```
+
+Each is called from several places — the encoder constructor, the SDP
+reconfigure path, and the audio network adaptor — so overwriting the six-byte
+prologue with `push rbp; mov edx, <constant>` pins the setting for all of them
+at once. That is the same trick the bitrate lock already used; the request
+constant in the signature is what tells the otherwise identical wrappers apart.
+
+| Site | Request | Pinned to |
+| --- | --- | --- |
+| `WebRtcOpus_Complexity_Max` | `OPUS_SET_COMPLEXITY` | 10 (Discord ships 9) |
+| `WebRtcOpus_Bandwidth_Fullband` | `OPUS_SET_BANDWIDTH` | `OPUS_BANDWIDTH_FULLBAND` |
+| `WebRtcOpus_PacketLoss_Zero` | `OPUS_SET_PACKET_LOSS_PERC` | 0 |
+
+The packet-loss one matters more than it looks. WebRTC feeds the measured uplink
+loss fraction into it, and libopus answers by trading audio bits for robustness —
+in CELT that means wider spreading and a more conservative allocation, so it is
+audible even with no SILK and no inband FEC in play.
+
+`WebRtcOpus_EnableFec` and `WebRtcOpus_EnableDtx` are shaped differently: they
+take no value argument, hardcoding `1` in each of their two arms. There the edit
+is that immediate, turning `OPUS_SET_INBAND_FEC(1)` into `(0)`, so the enable
+path disables instead. FEC spends payload on redundancy that only pays off under
+loss; DTX stops transmitting during what it judges to be silence, which on music
+is a gate that chews reverb tails and fades.
+
+## A field that was being patched by accident
+
+`OpusConfig_Application` is supposed to select `OPUS_APPLICATION_AUDIO` over
+VOIP. For a long time it wrote to the wrong offset. `AudioEncoderOpusConfig` is:
+
+| off | field |
+| --- | --- |
+| 0x00 | `frame_size_ms` |
+| 0x04 | `sample_rate_hz` |
+| 0x08 | `num_channels` |
+| 0x10 | `application` |
+| 0x14 | `bitrate_bps` value |
+| 0x18 | `bitrate_bps` engaged flag |
+
+The site wrote `1` to **0x18** — the engaged flag of the
+`std::optional<int> bitrate_bps` that starts at 0x14, which is already `1`. A
+no-op. `application` at 0x10 is the low half of the same `movabs` that carries
+the default bitrate in its high half, and it stayed `0` = kVoip.
+
+The layout is confirmed by `IsOk`, which uses `cmpb $1, 0x18(%rdi)` as its "has a
+bitrate" test, and by `WebRtcOpus_EncoderCreate`, which maps 0 to
+`OPUS_APPLICATION_VOIP` (2048) and 1 to `OPUS_APPLICATION_AUDIO` (2049).
+
+The consequence was worse than the bug. `opus_encode_frame_native` branches on
+exactly that field:
+
+```
+cmpl $0x800, 0x70(%r12)   ; st->application == OPUS_APPLICATION_VOIP?
+jne  dc_reject
+...                       ; inlined hp_cutoff
+```
+
+So on every build that inlines `hp_cutoff` — 1.0.155 onward — the encoder stayed
+in VOIP mode, libopus' high-pass ran unpatched on every frame, the zeroed
+`dc_reject` coefficient sat on a branch that was never taken, and the tool
+printed "filters bypassed". 1.0.153 was unaffected, because `hp_cutoff` was a
+real function there and got replaced outright. The regression arrived silently
+when the function was inlined and the "not needed on this build" excuse took
+over.
+
+## What Discord does to the signal before the encoder sees it
+
+Everything above is about how the signal is encoded. WebRTC's audio processing
+module runs first, and what it removes is not recoverable afterwards:
+
+- **AGC** rides your level up and down. There are two generations of it running
+  side by side — AGC1 (`AgcManagerDirect` and its per-channel `MonoAgc`) and AGC2
+  (`GainController2` plus `AdaptiveDigitalGainController`) — along with an
+  `InputVolumeController` that moves the operating system's own capture slider.
+- **Noise suppression** (`NoiseSuppressor`) is spectral subtraction tuned for
+  speech. Room tone, reverb tails and fade-outs are exactly what it is built to
+  delete.
+- **Echo cancellation** (`EchoCanceller3`) subtracts an adaptive, nonlinear
+  estimate of what your speakers are playing from what your microphone heard. On
+  music it is the single most destructive stage in the chain.
+
+Each of these is replaced with a bare `ret` at its entry. That is safe here for a
+reason worth stating: every one of them returns void, and none is the only writer
+of state something downstream reads unconditionally. Returning early therefore
+leaves the capture buffer exactly as it arrived.
+
+The one that needed checking was AEC3. `EchoCanceller3::ProcessCapture` is also
+what drains the render queue, so stubbing it means the queue fills up.
+`RenderWriter::Insert` handles a full queue by discarding the frame — there is no
+check that aborts — so the cost is bounded and memory does not grow. Had there
+been a `RTC_CHECK` there, this would have had to be done at the configuration
+level instead.
+
+These sites are located by symbol only, with no signature fallback. That is a
+deliberate exception to the rule elsewhere in the catalogue: the bodies are
+large, heavily inlined and different in every build, so a prologue signature
+specific enough to be safe would be too brittle to be worth carrying. Every build
+seen so far ships a full `.symtab`; on one that did not, these would report
+MISSING and, being non-critical, the rest of the patch would still apply.
+
+Two of them changed signature between builds without changing behaviour —
+`GainController2::Process` lost a leading `optional<float>`, and `MonoAgc` moved
+from `rtc::ArrayView` to `webrtc::ArrayView` when the namespaces were merged. A
+site's `symbols` list takes alternatives in order, which is all that was needed.
+
+## Choosing what to apply
+
+`patch` opens a picker rather than applying the whole catalogue. Sites carry a
+group, groups carry a plain-language summary, and the summary is what the person
+at the keyboard is actually choosing between — "turns off noise removal, which
+treats reverb tails as noise to be deleted" rather than
+`NoiseSuppressorProcess_Bypass`.
+
+Defaults follow one rule: on for anything that gets the signal through untouched,
+off for anything that is a trade. That puts every group on except constant
+bitrate, which spends bandwidth without improving what you hear. It also puts
+echo cancellation's bypass on by default, which is right for the tool's purpose
+and wrong for anyone on speakers, so that group carries a caveat line the picker
+shows in yellow.
+
+The picker also shows, per group, how many of its sites were located in this
+build — counting a site the build does not need as covered, the same way `scan`
+prints `n/a` rather than a gap.
+
+Implementation is dependency-free like the rest of the tool: raw mode comes from
+shelling out to `stty`, and the rest is ANSI escapes and bytes read from stdin.
+`stty -g` failing is how it detects that there is no terminal, in which case it
+falls back to the defaults instead of failing. The saved terminal state is
+restored from a `Drop` impl, so an error or a Ctrl-C on the way through still
+puts the terminal back.
+
 ## Interaction with Discord's updater
 
 Discord ships voice-module updates as binary deltas and verifies the SHA-256 of
