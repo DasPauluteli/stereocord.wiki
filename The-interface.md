@@ -14,8 +14,14 @@ in the repository and depend on nothing.
 Every Discord channel the tool knows about — Stable, PTB, Canary, Development —
 listed whether or not it is installed. The ones that are not are greyed out and
 the cursor skips them, because "Canary: not installed" answers the question and
-a list that silently omits it does not. Installs whose module Discord has not
-downloaded yet are shown the same way, with the reason.
+a list that silently omits it does not.
+
+An install with no voice module is shown with which of the two reasons it is,
+because they need opposite things. A module Discord has not downloaded yet needs
+the client launching once, and that row stays greyed out. A module that was
+*removed* will never come back on its own — the updater still has it recorded as
+installed — so that row is selectable even though there is nothing to read
+there, because the way out of that state is on its manage screen.
 
 The last entry takes a path. Custom clients ship Discord's own voice module, so
 patching one is the same operation, and the path box exists for them. Tab
@@ -79,13 +85,37 @@ defaulting to *Cancel* when it is destructive:
   what to do before letting Discord update — it checks the module's hash before
   applying a delta, and a patched file makes the update fail silently.
 - **Delete the backup.** Frees the space and makes that install unrestorable.
-- **Delete the module.** Discord downloads a current one on next launch. This is
-  the way out when a module was patched by something that kept no backup, or
-  when an update is wedged. It removes the whole `discord_voice-<n>` directory,
-  because that is the unit Discord's updater installs — a directory left behind
-  with one file missing reads to Discord as a complete install. Only offered for
-  a real Discord install: deleting a custom client's module would delete it for
-  good, since nothing is going to fetch it back.
+- **Reinstall the voice module.** The way out when a module was patched by
+  something that kept no backup, or when an update is wedged. Only offered for a
+  real Discord install: a custom client has no updater behind it, so deleting
+  its module would delete it for good.
+
+  This removes two things, and both are necessary. The whole
+  `discord_voice-<n>` directory goes, because that is the unit Discord's updater
+  installs and one left behind with a file missing reads to Discord as a
+  complete install. And `installer.db` goes with it, because the updater keeps
+  its record of what is installed there and **trusts that record without
+  checking the files exist**. Remove only the directory and the next launch logs
+
+  ```text
+  Updater received command 12: InstallModule { name: "discord_voice" }
+  Install of module discord_voice finished successfully.
+  ```
+
+  having downloaded nothing. Voice then stays broken and the client reports the
+  installation as corrupt, because the module it was told exists cannot be
+  loaded — and every restart reaches the same conclusion.
+
+  Clearing the record makes the updater treat every module as not installed and
+  fetch them again on the next start. The database holds an install id and the
+  version and file manifests of what is installed, and nothing else; logins,
+  servers, settings and cache are in sibling files and are not touched. A copy
+  of it is kept under `~/.local/state/stereocord/backups/`.
+
+  Launching still works with the database gone. The launcher script runs
+  `$XDG_CONFIG_HOME/<channel>/<Exe>` — a symlink into the `app-<version>`
+  directory — and only falls back to the bootstrap downloader when *that* is
+  missing. It never reads the database to decide what to start.
 
 Anything that cannot apply is greyed out with the reason in the pane beside it,
 rather than hidden.
