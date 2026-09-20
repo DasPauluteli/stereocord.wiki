@@ -1,6 +1,7 @@
 **stereocord**
 
 - [Home](Home)
+- [The interface](The-interface)
 - [How it works](How-it-works)
 - [Measuring](Measuring)
 

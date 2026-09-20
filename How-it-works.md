@@ -355,29 +355,83 @@ site's `symbols` list takes alternatives in order, which is all that was needed.
 
 ## Choosing what to apply
 
-`patch` opens a picker rather than applying the whole catalogue. Sites carry a
-group, groups carry a plain-language summary, and the summary is what the person
-at the keyboard is actually choosing between — "turns off noise removal, which
-treats reverb tails as noise to be deleted" rather than
-`NoiseSuppressorProcess_Bypass`.
+The catalogue is not applied wholesale. Sites carry a group, groups carry a
+plain-language summary, and the summary is what the person at the keyboard is
+actually choosing between — "turns off noise removal, which treats reverb tails
+as noise to be deleted" rather than `NoiseSuppressorProcess_Bypass`.
 
 Defaults follow one rule: on for anything that gets the signal through untouched,
 off for anything that is a trade. That puts every group on except constant
 bitrate, which spends bandwidth without improving what you hear. It also puts
 echo cancellation's bypass on by default, which is right for the tool's purpose
-and wrong for anyone on speakers, so that group carries a caveat line the picker
-shows in yellow.
+and wrong for anyone on speakers, so that group carries a caveat line shown in
+yellow beside it.
 
-The picker also shows, per group, how many of its sites were located in this
-build — counting a site the build does not need as covered, the same way `scan`
-prints `n/a` rather than a gap.
+Each group also shows how many of its sites were located in this build —
+counting a site the build does not need as covered, the same way `scan` prints
+`n/a` rather than a gap. On the command line the same choice is `--groups
+stereo,bitrate` or `--groups all`, and `stereocord groups` prints every summary
+as text.
 
-Implementation is dependency-free like the rest of the tool: raw mode comes from
-shelling out to `stty`, and the rest is ANSI escapes and bytes read from stdin.
-`stty -g` failing is how it detects that there is no terminal, in which case it
-falls back to the defaults instead of failing. The saved terminal state is
-restored from a `Drop` impl, so an error or a Ctrl-C on the way through still
-puts the terminal back.
+Whichever way the choice is made, the writing is the same code: the interface
+and the command line both go through `src/apply.rs`, which loads the module,
+restores from the backup if something has already patched it, builds the plan,
+validates it against the bytes present, takes the backup, writes through a
+temporary file and reads the result back. Two front ends with one implementation
+is the only way "patched" cannot come to mean two things.
+
+## Reading a module back
+
+Locating sites answers a question about the tool — can the catalogue still find
+its way around this build. It does not answer the question the person has, which
+is what this module is currently doing to their audio. A site can be perfectly
+locatable and simply not applied.
+
+The obstacle is that a patched module hides its own evidence. Most signatures
+key on the very instructions the patch overwrites, so scanning a patched file
+reports two thirds of the catalogue as MISSING and can say almost nothing about
+what was done to it. Earlier versions printed a paragraph explaining that this
+was expected rather than a fault, which is an admission that the report was not
+answering the question.
+
+The way out is the backup. It is a stock copy of the same build, and patching
+never changes the file's length — every edit is an overwrite in place — so an
+offset resolved against the backup is valid in the patched file byte for byte.
+Resolve there, read here. With a backup on record, a patched module is exactly
+as legible as a stock one; without one, the readout says so rather than
+pretending.
+
+Each site is then read back through its own action. Fixed-byte sites compare
+against both the patched value and the stock one. The `opus_encoder_ctl` locks
+are recognised by their rewritten prologue (`push rbp; mov edx, imm32`) and the
+immediate is read out of it, which is where the bitrate shown in the readout
+comes from — the number actually in the file, not the number that was asked for.
+The injected filters are recognised by their marker prefix. A RIP-relative
+coefficient is followed to its target and the float compared.
+
+Every one of those can also answer *neither*, and that third answer is load
+bearing. A site that is neither stock nor patched means a signature landed
+somewhere unintended, or a backup from a different build, or another tool
+entirely — and reporting any of those as a confident yes or no is worse than
+reporting nothing. The same applies upwards: rows built from several sites use a
+three-valued combination, so a row is red only when something is known to be
+off, and says "cannot tell" when it is merely unreadable. Treating unreadable as
+unpatched would turn a fully patched install with no backup into a panel of red
+warnings about things that are in fact fine.
+
+Two places need more care than a straight combination. `HpCutoff_Inject` is
+excused on builds where libopus cannot reach `hp_cutoff` at all — but only
+because the application patch selects `kAudio`, so it counts as bypassed only
+when that patch is actually applied, not merely when its site was found. The
+`dc_reject` pair is the same shape: the function replaced or its coefficient
+zeroed both count, and the inlined-build excuse counts only alongside the
+coefficient actually being zero.
+
+A file where nothing at all resolves is reported as unrecognised rather than as
+stock. Zero matches means either that this is not Discord's voice module — a
+path box invites pointing at the wrong file — or that it is a build so far ahead
+of the catalogue that none of it applies. "Untouched" would be a confident
+answer to a question that was never understood.
 
 ## Interaction with Discord's updater
 
